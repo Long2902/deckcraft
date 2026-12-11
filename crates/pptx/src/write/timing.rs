@@ -1,7 +1,7 @@
 //! Transitions and the animation timing tree.
 
 use deckcraft_model::anim::{AnimClass, AnimStart, Animation, TextBuild, Transition};
-use deckcraft_model::{Shape, ShapeKind, find_shape};
+use deckcraft_model::{MediaClip, Shape, ShapeId, ShapeKind, find_shape, walk};
 
 use super::shapes::IdMap;
 use super::{Exp, Out};
@@ -526,7 +526,7 @@ fn group<'a>(effects: Vec<Eff<'a>>) -> Groups<'a> {
     clicks
 }
 
-fn click_pars(w: &mut W, x: &mut Exp, ids: &mut Ids, clicks: &Groups, interactive: bool) {
+fn click_pars(w: &mut W, x: &mut Exp, ids: &mut Ids, clicks: &Groups, interactive: bool, seq_id: u32) {
     for (ci, (auto, afters)) in clicks.iter().enumerate() {
         w.open0("p:par");
         w.open("p:cTn", A::new().a("id", ids.next()).a("fill", "hold"));
@@ -537,7 +537,7 @@ fn click_pars(w: &mut W, x: &mut Exp, ids: &mut Ids, clicks: &Groups, interactiv
             w.empty("p:cond", A::new().a("delay", "indefinite"));
             if *auto {
                 w.open("p:cond", A::new().a("evt", "onBegin").a("delay", 0));
-                w.val("p:tn", 2);
+                w.val("p:tn", seq_id);
                 w.close("p:cond");
             }
         }
@@ -569,13 +569,102 @@ fn para_count(s: &Shape) -> u32 {
     s.text.as_ref().map(|t| t.paragraphs.iter().filter(|p| !p.is_empty()).count()).unwrap_or(0).min(10_000) as u32
 }
 
-/// Write `p:timing` for a slide's animations.
+/// True when the slide needs a `<p:timing>` element (animations or any embedded media clip).
+pub fn has_timing(anims: &[Animation], shapes: &[Shape]) -> bool {
+    if !anims.is_empty() {
+        return true;
+    }
+    let mut found = false;
+    walk(shapes, &mut |sh, _| {
+        if matches!(sh.kind, ShapeKind::Media(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn media_node(w: &mut W, ids: &mut Ids, spid: u32, clip: &MediaClip) {
+    let tag = if clip.video { "p:video" } else { "p:audio" };
+    if clip.video {
+        w.open(tag, A::new().t("fullScrn", clip.full_screen));
+    } else {
+        w.open0(tag);
+    }
+    let vol = if clip.volume.is_finite() { clip.volume.clamp(0.0, 1.0) } else { 1.0 };
+    let vol_attr = (vol > 0.0001 && vol < 0.9999).then(|| (vol * 100_000.0).round() as u32);
+    let mute = vol <= 0.0001;
+    w.open(
+        "p:cMediaNode",
+        A::new()
+            .o("vol", vol_attr)
+            .t("mute", mute)
+            .o("numSld", clip.play_across_slides.then_some(999))
+            .o("showWhenStopped", clip.hide_while_not_playing.then_some("0")),
+    );
+    w.open(
+        "p:cTn",
+        A::new()
+            .a("id", ids.next())
+            .a("fill", if clip.rewind { "remove" } else { "hold" })
+            .o("repeatCount", clip.loop_play.then_some("indefinite"))
+            .a("display", 0),
+    );
+    w.open0("p:stCondLst");
+    w.empty("p:cond", A::new().a("delay", "indefinite"));
+    w.close("p:stCondLst");
+    w.close("p:cTn");
+    w.open0("p:tgtEl");
+    w.empty("p:spTgt", A::new().a("spid", spid));
+    w.close("p:tgtEl");
+    w.close("p:cMediaNode");
+    w.close(tag);
+}
+
+/// Write `p:timing` for a slide's animations and media nodes.
 pub fn timing(w: &mut W, x: &mut Exp, anims: &[Animation], shapes: &[Shape], idmap: &IdMap) {
+    let mut media_nodes: Vec<(u32, ShapeId, &MediaClip)> = vec![];
+    walk(shapes, &mut |sh, _| {
+        if let ShapeKind::Media(clip) = &sh.kind
+            && let Some(spid) = idmap.get(sh.id)
+        {
+            media_nodes.push((spid, sh.id, clip));
+        }
+    });
+    let mut slide_start_plays: Vec<ShapeId> = vec![];
+    let mut seen_main_click = false;
+    for a in anims.iter().take(10_000) {
+        if a.trigger.is_none() && a.start == AnimStart::OnClick {
+            seen_main_click = true;
+            continue;
+        }
+        if a.trigger.is_none()
+            && !seen_main_click
+            && a.class == AnimClass::Media
+            && a.effect == "play"
+            && matches!(a.start, AnimStart::WithPrevious | AnimStart::AfterPrevious)
+        {
+            slide_start_plays.push(a.shape);
+        }
+    }
+    let mut synth_anims: Vec<Animation> = vec![];
+    for &(_, sh_id, clip) in &media_nodes {
+        if clip.autoplay && !slide_start_plays.contains(&sh_id) {
+            synth_anims.push(Animation {
+                shape: sh_id,
+                class: AnimClass::Media,
+                effect: "play".into(),
+                start: AnimStart::WithPrevious,
+                duration_ms: 0,
+                preset_id: Some(1),
+                ..Default::default()
+            });
+        }
+    }
     let mut grp_count: std::collections::HashMap<u32, u32> = Default::default();
     let mut main: Vec<Eff> = vec![];
     let mut triggered: Vec<(u32, Vec<Eff>)> = vec![];
     let mut bld: Vec<(u32, u32, bool)> = vec![];
-    for a in anims.iter().take(10_000) {
+    for a in synth_anims.iter().chain(anims.iter().take(10_000)) {
         let Some(spid) = idmap.get(a.shape) else {
             log::warn!("pptx: animation on missing shape {} skipped", a.shape);
             continue;
@@ -621,7 +710,7 @@ pub fn timing(w: &mut W, x: &mut Exp, anims: &[Animation], shapes: &[Shape], idm
             None => main.extend(effs),
         }
     }
-    if main.is_empty() && triggered.is_empty() {
+    if main.is_empty() && triggered.is_empty() && media_nodes.is_empty() {
         return;
     }
     let mut ids = Ids(0);
@@ -632,10 +721,11 @@ pub fn timing(w: &mut W, x: &mut Exp, anims: &[Animation], shapes: &[Shape], idm
     w.open0("p:childTnLst");
     if !main.is_empty() {
         let clicks = group(main);
+        let main_seq_id = ids.next();
         w.open("p:seq", A::new().a("concurrent", 1).a("nextAc", "seek"));
-        w.open("p:cTn", A::new().a("id", ids.next()).a("dur", "indefinite").a("nodeType", "mainSeq"));
+        w.open("p:cTn", A::new().a("id", main_seq_id).a("dur", "indefinite").a("nodeType", "mainSeq"));
         w.open0("p:childTnLst");
-        click_pars(w, x, &mut ids, &clicks, false);
+        click_pars(w, x, &mut ids, &clicks, false, main_seq_id);
         w.close("p:childTnLst");
         w.close("p:cTn");
         w.open0("p:prevCondLst");
@@ -667,11 +757,12 @@ pub fn timing(w: &mut W, x: &mut Exp, anims: &[Animation], shapes: &[Shape], idm
             w.close("p:tgtEl");
             w.close("p:cond");
         };
+        let int_seq_id = ids.next();
         w.open("p:seq", A::new().a("concurrent", 1).a("nextAc", "seek"));
         w.open(
             "p:cTn",
             A::new()
-                .a("id", ids.next())
+                .a("id", int_seq_id)
                 .a("restart", "whenNotActive")
                 .a("fill", "hold")
                 .a("evtFilter", "cancelBubble")
@@ -684,13 +775,16 @@ pub fn timing(w: &mut W, x: &mut Exp, anims: &[Animation], shapes: &[Shape], idm
         w.empty("p:rtn", A::new().a("val", "all"));
         w.close("p:endSync");
         w.open0("p:childTnLst");
-        click_pars(w, x, &mut ids, &clicks, true);
+        click_pars(w, x, &mut ids, &clicks, true, int_seq_id);
         w.close("p:childTnLst");
         w.close("p:cTn");
         w.open0("p:nextCondLst");
         trig_cond(w);
         w.close("p:nextCondLst");
         w.close("p:seq");
+    }
+    for &(spid, _, clip) in &media_nodes {
+        media_node(w, &mut ids, spid, clip);
     }
     w.close("p:childTnLst");
     w.close("p:cTn");

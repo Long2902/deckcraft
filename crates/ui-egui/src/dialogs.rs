@@ -274,7 +274,7 @@ fn album_choice(ui: &mut Ui, d: &mut Dialog, id: &str, key: &str, default: &str,
     opened.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, label));
 }
 
-const ALBUM_THEMES: &[&str] = &["DuyLong Powerpoint", "Harbor", "Ember", "Meadow", "Nocturne", "Paper", "Coral Reef", "Slate"];
+const ALBUM_THEMES: &[&str] = &["DuyLong Powerpoint", "Harbor", "Ember", "Meadow", "Nocturne", "Paper", "Coral Reef", "Slate", "Ion Boardroom"];
 
 fn current_theme(app: &SlideApp) -> String {
     app.session
@@ -2081,10 +2081,14 @@ fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         }
         "about" => {
             let mut tab = d.get("tab", "about");
-            if (tab == "contributors" && !false) || (tab == "models" && !false) { tab = "about".into(); }
+            if (tab == "contributors" && !false) || (tab == "models" && !false) {
+                tab = "about".into();
+            }
             ui.horizontal(|ui| {
                 for (k, l) in [("about", "About"), ("contributors", "Contributors"), ("models", "Models")] {
-                    if (k == "contributors" && !false) || (k == "models" && !false) { continue; }
+                    if (k == "contributors" && !false) || (k == "models" && !false) {
+                        continue;
+                    }
                     if ui.selectable_label(tab == k, l).clicked() {
                         d.fields.insert("tab".into(), k.into());
                     }
@@ -2096,7 +2100,9 @@ fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
                     // The credits need room for the table; the About tab keeps its compact size.
                     ui.set_min_size(vec2(640.0, 380.0));
                     ui.set_max_height(380.0);
-                    egui::ScrollArea::horizontal().id_salt("craft-about-deck-credits").show(ui, |ui| { if tab == "models" { crate::credits::models_ui(ui) } else { crate::credits::contributors_ui(ui) } });
+                    egui::ScrollArea::horizontal()
+                        .id_salt("craft-about-deck-credits")
+                        .show(ui, |ui| if tab == "models" { crate::credits::models_ui(ui) } else { crate::credits::contributors_ui(ui) });
                 }
                 _ => about(app, ui),
             }
@@ -2618,7 +2624,7 @@ fn pretty_equation(s: &str) -> String {
     out.replace("sqrt", "√").replace("<=", "≤").replace(">=", "≥").replace("!=", "≠").replace("pi", "π").replace("+-", "±")
 }
 
-pub fn about(_app: &mut SlideApp, ui: &mut Ui) {
+pub fn about(app: &mut SlideApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
@@ -2629,10 +2635,11 @@ pub fn about(_app: &mut SlideApp, ui: &mut Ui) {
         // Mô tả About đã được ẩn (chỉ giữ lại thông tin pháp lý bắt buộc).
         ui.label("An open-source, clean-room project. Not affiliated with Microsoft.");
         ui.add_space(6.0);
-                // Không hiển thị link tùy chọn.
+        // Không hiển thị link tùy chọn.
         ui.add_space(6.0);
         ui.label(egui::RichText::new("MIT OR Apache-2.0 · © 2026 ArtCraft Team and the DeckCraft contributors").size(11.0).color(t.text_faint));
     });
+    crate::updater::section(app, ui);
 }
 
 /// "Version X.Y.Z" plus, for release builds, the short commit and build date. The version comes

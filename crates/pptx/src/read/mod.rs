@@ -345,27 +345,67 @@ fn max_cnvpr(el: &El, m: &mut u32) {
     }
 }
 
-/// The theme of a `.thmx` theme file (its `officeDocument` is a theme part), or of the first
-/// master of a `.pptx` / `.potx`, with the media its format scheme uses (ids from 1).
+/// The theme of a `.thmx` theme file (its `officeDocument` is a theme or `themeManager` part),
+/// or of the first master of a `.pptx` / `.potx` / `.ppsx`, with the media its format scheme uses
+/// (ids from 1).
 pub fn import_theme(bytes: &[u8]) -> Result<(deckcraft_model::theme::Theme, Vec<MediaItem>), PptxError> {
     let pkg = Package::open(bytes)?;
-    let target = pkg.rels("").first_of("officeDocument").map(|r| r.target.clone());
-    let theme_path = match &target {
-        Some(t) if pkg.xml(t).is_some_and(|d| d.root.is("theme")) => t.clone(),
-        _ => {
-            // A presentation: its first master's theme.
-            let pres = target.unwrap_or_else(|| "ppt/presentation.xml".into());
-            let pres_doc = load(&pkg, &pres).ok_or_else(|| PptxError::NotPptx("neither a theme nor a presentation".into()))?;
-            let pres_part = Part::new(&pkg, &pres, &pres_doc);
-            let master = pres_doc
+    let root_rels = pkg.rels("");
+    let target = root_rels.first_of("officeDocument").filter(|r| !r.external).map(|r| r.target.clone());
+    let is_theme = |path: &str| pkg.xml(path).is_some_and(|d| d.root.is("theme"));
+    let mut theme_path: Option<String> = None;
+    let mut pres_err: Option<PptxError> = None;
+
+    // 1. officeDocument rel target whose root is <a:theme>
+    // 2. officeDocument rel target whose root is <a:themeManager> (standard MS Office .thmx)
+    if let Some(t) = &target
+        && let Some(d) = pkg.xml(t)
+    {
+        if d.root.is("theme") {
+            theme_path = Some(t.clone());
+        } else if d.root.is("themeManager")
+            && let Some(r) = pkg.rels(t).first_of("theme").filter(|r| !r.external)
+            && is_theme(&r.target)
+        {
+            theme_path = Some(r.target.clone());
+        }
+    }
+    // 3. Root `theme` rel whose root is <a:theme>
+    if theme_path.is_none()
+        && let Some(r) = root_rels.first_of("theme").filter(|r| !r.external)
+        && is_theme(&r.target)
+    {
+        theme_path = Some(r.target.clone());
+    }
+    // 4. Presentation (.pptx/.potx/.ppsx, root is <p:presentation>) -> first slideMaster -> theme rel
+    if theme_path.is_none() {
+        let pres = target.as_deref().unwrap_or("ppt/presentation.xml");
+        if let Some(pres_doc) = load(&pkg, pres)
+            && pres_doc.root.is("presentation")
+        {
+            let pres_part = Part::new(&pkg, pres, &pres_doc);
+            match pres_doc
                 .root
                 .child("sldMasterIdLst")
                 .and_then(|l| l.children_named("sldMasterId").next())
                 .and_then(|m| pres_part.rels.target(m.attr("r:id").unwrap_or("")).map(String::from))
                 .or_else(|| pres_part.rels.all_of("slideMaster").next().map(|r| r.target.clone()))
-                .ok_or_else(|| PptxError::NotPptx("the presentation has no slide master".into()))?;
-            pkg.rels(&master).first_of("theme").map(|r| r.target.clone()).ok_or_else(|| PptxError::NotPptx("the slide master has no theme".into()))?
+            {
+                Some(master) => match pkg.rels(&master).first_of("theme") {
+                    Some(r) => theme_path = Some(r.target.clone()),
+                    None => pres_err = Some(PptxError::NotPptx("the slide master has no theme".into())),
+                },
+                None => pres_err = Some(PptxError::NotPptx("the presentation has no slide master".into())),
+            }
         }
+    }
+    // 5. Fallback: [Content_Types].xml override for theme+xml whose root is <a:theme>
+    if theme_path.is_none() {
+        theme_path = pkg.parts_by_content_type("application/vnd.openxmlformats-officedocument.theme+xml").into_iter().find(|p| is_theme(p));
+    }
+    let theme_path = match theme_path {
+        Some(p) => p,
+        None => return Err(pres_err.unwrap_or_else(|| PptxError::NotPptx("neither a theme nor a presentation".into()))),
     };
     let doc = load(&pkg, &theme_path).ok_or_else(|| PptxError::NotPptx(format!("missing or unreadable {theme_path}")))?;
     if !doc.root.is("theme") {
@@ -1120,6 +1160,7 @@ fn read_slide(imp: &mut Imp, part: &Part, doc: &Doc, id: SlideId, layout: Layout
     }
     if let Some(t) = root.child("timing") {
         s.animations = timing::animations(imp, part, &ctx, t, &s.shapes);
+        timing::apply_media_timing(&ctx, t, &mut s.shapes, &mut s.animations);
     }
     if let Some(ext) = root.child("extLst").filter(|e| !has_rel_refs(e)) {
         s.raw_ext = Some(ext.elements().map(|e| part.keep(e)).collect());

@@ -1381,7 +1381,8 @@ fn account(app: &mut SlideApp, ui: &mut Ui) {
             ) {
                 let _ = app.run("app.about", json!({}));
             }
-                        // Không hiển thị link tùy chọn.
+            crate::updater::section(app, ui);
+            // Không hiển thị link tùy chọn.
         });
     });
 }

@@ -1,7 +1,7 @@
 //! Slide transitions (`p:transition`) and animations (`p:timing`).
 
-use deckcraft_model::Shape;
 use deckcraft_model::anim::{AnimClass, AnimStart, Animation, TextBuild, Transition};
+use deckcraft_model::{Shape, ShapeId, ShapeKind, find_shape, find_shape_mut};
 
 use super::shapes::IdCtx;
 use super::{Imp, Part, dml};
@@ -41,6 +41,19 @@ pub fn transition(imp: &mut Imp, part: &Part, t: &El) -> Option<Transition> {
     });
     if let Some(snd) = t.path(&["sndAc", "stSnd", "snd"]) {
         tr.sound = dml::media_ref(imp, part, snd);
+        if let Some(mid) = tr.sound
+            && let Some(raw_name) = snd.attr("name")
+        {
+            let clean = raw_name.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+            if !clean.is_empty()
+                && !clean.chars().any(char::is_control)
+                && clean != "."
+                && clean != ".."
+                && let Some(item) = imp.media.iter_mut().find(|m| m.id == mid)
+            {
+                item.name = clean.to_string();
+            }
+        }
         tr.sound_loop = t.path(&["sndAc", "stSnd"]).and_then(|s| s.attr("loop")).is_some_and(|v| v == "1" || v == "true");
     }
     tr.stop_sound = t.path(&["sndAc", "endSnd"]).is_some();
@@ -53,6 +66,25 @@ pub fn transition(imp: &mut Imp, part: &Part, t: &El) -> Option<Transition> {
 struct Found<'a> {
     ctn: &'a El,
     trigger: Option<u32>,
+}
+
+fn trigger_in_cond_lst(lst: &El) -> Option<u32> {
+    let mut fallback = None;
+    for cond in lst.children_named("cond") {
+        if let Some(spid) = cond.path(&["tgtEl", "spTgt"]).and_then(|s| s.u32("spid")) {
+            if cond.attr("evt") == Some("onClick") {
+                return Some(spid);
+            }
+            if fallback.is_none() {
+                fallback = Some(spid);
+            }
+        }
+    }
+    fallback
+}
+
+fn interactive_trigger(seq: &El, ctn: &El) -> Option<u32> {
+    ctn.child("stCondLst").and_then(trigger_in_cond_lst).or_else(|| seq.child("nextCondLst").and_then(trigger_in_cond_lst))
 }
 
 fn collect<'a>(e: &'a El, trigger: Option<u32>, out: &mut Vec<Found<'a>>, depth: usize) {
@@ -69,7 +101,7 @@ fn collect<'a>(e: &'a El, trigger: Option<u32>, out: &mut Vec<Found<'a>>, depth:
             && let Some(ctn) = c.child("cTn")
             && ctn.attr("nodeType") == Some("interactiveSeq")
         {
-            trig = ctn.path(&["stCondLst", "cond", "tgtEl", "spTgt"]).and_then(|s| s.u32("spid"));
+            trig = interactive_trigger(c, ctn);
         }
         collect(c, trig, out, depth + 1);
     }
@@ -183,4 +215,100 @@ pub fn animations(imp: &mut Imp, part: &Part, ctx: &IdCtx, timing: &El, _shapes:
         out.push((a, file_id, grp));
     }
     out.into_iter().map(|(a, _, _)| a).collect()
+}
+
+fn vol_attr(cmn: &El) -> Option<f64> {
+    let raw = cmn.attr("vol")?.trim();
+    if let Some(pct) = raw.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(0.0, 1.0))
+    } else {
+        raw.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v / 100_000.0).clamp(0.0, 1.0))
+    }
+}
+
+/// Apply `<p:video>` / `<p:audio>` `<p:cMediaNode>` attributes and synthetic autoplay media-play
+/// animations back onto matching `MediaClip`s, absorbing synthetic autoplay-only entries so
+/// save → reload → save → reload stays idempotent.
+pub fn apply_media_timing(ctx: &IdCtx, timing_el: &El, shapes: &mut [Shape], animations: &mut Vec<Animation>) {
+    let mut media_els = vec![];
+    timing_el.find_all("video", &mut media_els);
+    timing_el.find_all("audio", &mut media_els);
+    for el in media_els {
+        let Some(cmn) = el.child("cMediaNode") else { continue };
+        let Some(spid) = cmn.path(&["tgtEl", "spTgt"]).and_then(|s| s.u32("spid")) else { continue };
+        let Some(shape_id) = ctx.lookup(spid) else { continue };
+        let Some(shape) = find_shape_mut(shapes, shape_id) else { continue };
+        let ShapeKind::Media(clip) = &mut shape.kind else { continue };
+
+        if el.is("video")
+            && let Some(fs) = el.bool("fullScrn")
+        {
+            clip.full_screen = fs;
+        }
+        if let Some(show) = cmn.bool("showWhenStopped") {
+            clip.hide_while_not_playing = !show;
+        }
+        if cmn.bool("mute") == Some(true) {
+            clip.volume = 0.0;
+        } else if let Some(v) = vol_attr(cmn) {
+            clip.volume = v;
+        }
+        if let Some(n) = cmn.u32("numSld") {
+            clip.play_across_slides = n > 1;
+        }
+        if let Some(ctn) = cmn.child("cTn") {
+            if ctn.attr("repeatCount") == Some("indefinite") {
+                clip.loop_play = true;
+            }
+            if ctn.attr("fill") == Some("remove") {
+                clip.rewind = true;
+            }
+            if let Some(st) = ctn.child("stCondLst")
+                && st.children_named("cond").any(|c| c.attr("evt").is_none() && ms_attr(c, "delay") == Some(0))
+            {
+                clip.autoplay = true;
+            }
+        }
+    }
+
+    let mut auto_shapes: Vec<ShapeId> = vec![];
+    let mut seen_main_click = false;
+    for a in animations.iter() {
+        if a.trigger.is_none() && a.start == AnimStart::OnClick {
+            seen_main_click = true;
+            continue;
+        }
+        if a.class == AnimClass::Media
+            && a.effect == "play"
+            && a.trigger.is_none()
+            && !seen_main_click
+            && matches!(a.start, AnimStart::WithPrevious | AnimStart::AfterPrevious)
+        {
+            auto_shapes.push(a.shape);
+        }
+    }
+    for id in auto_shapes {
+        if let Some(shape) = find_shape_mut(shapes, id)
+            && let ShapeKind::Media(clip) = &mut shape.kind
+        {
+            clip.autoplay = true;
+        }
+    }
+
+    let mut seen_main_click = false;
+    animations.retain(|a| {
+        if a.trigger.is_none() && a.start == AnimStart::OnClick {
+            seen_main_click = true;
+            return true;
+        }
+        let is_synth = a.class == AnimClass::Media
+            && a.effect == "play"
+            && a.trigger.is_none()
+            && !seen_main_click
+            && a.start == AnimStart::WithPrevious
+            && a.delay_ms == 0
+            && a.repeat <= 1
+            && find_shape(shapes, a.shape).is_some_and(|sh| matches!(sh.kind, ShapeKind::Media(_)));
+        !is_synth
+    });
 }

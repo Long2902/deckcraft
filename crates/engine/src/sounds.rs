@@ -1,11 +1,19 @@
 //! Built-in transition sounds, synthesised on demand so DeckCraft ships no sound files: short
-//! mono 16-bit WAVs named like PowerPoint's (Chime, Click, Camera, Whoosh, Drum Roll, Laser).
+//! mono 16-bit WAVs named like PowerPoint's (Chime, Click, Camera, Whoosh, Drum Roll, Laser,
+//! Applause).
 
 use std::f64::consts::TAU;
 
 /// (id, label) of the built-in sounds, in menu order.
-pub const BUILTIN: [(&str, &str); 6] =
-    [("chime", "Chime"), ("click", "Click"), ("camera", "Camera"), ("whoosh", "Whoosh"), ("drumRoll", "Drum Roll"), ("laser", "Laser")];
+pub const BUILTIN: [(&str, &str); 7] = [
+    ("chime", "Chime"),
+    ("click", "Click"),
+    ("camera", "Camera"),
+    ("whoosh", "Whoosh"),
+    ("drumRoll", "Drum Roll"),
+    ("laser", "Laser"),
+    ("applause", "Applause"),
+];
 
 const RATE: u32 = 22_050;
 
@@ -44,9 +52,64 @@ pub fn builtin(id: &str) -> Option<Vec<u8>> {
                 (-t * 4.0).exp() * attack(t, 0.003) * phase.sin().signum() * 0.35
             })
         }
+        "applause" => synthesize_applause(&mut noise),
         _ => return None,
     };
     Some(wav(&samples))
+}
+
+fn synthesize_applause(noise: &mut Lcg) -> Vec<f64> {
+    let secs = 1.6;
+    let total = (secs * RATE as f64) as usize;
+    let mut buf = vec![0.0f64; total];
+    let rate_f = RATE as f64;
+    let clap_len = (0.075 * rate_f) as usize;
+
+    // 48 overlapping band-passed hand-clap bursts spread across the audience swell.
+    for idx in 0..48usize {
+        let u = (noise.next() + 1.0) * 0.5;
+        let base = idx as f64 / 48.0;
+        let onset_s = (base * 1.32 + u * 0.12).clamp(0.0, 1.48);
+        let start = (onset_s * rate_f) as usize;
+        let decay = 42.0 + ((noise.next() + 1.0) * 0.5) * 48.0;
+        let amp = 0.35 + ((noise.next() + 1.0) * 0.5) * 0.55;
+        let lp_a = 0.18 + ((noise.next() + 1.0) * 0.5) * 0.28;
+        let hp_a = 0.78 + ((noise.next() + 1.0) * 0.5) * 0.16;
+        let mut lp = 0.0;
+        let mut hp = 0.0;
+        let mut prev_x = 0.0;
+        let end = (start + clap_len).min(total);
+        for (j, slot) in buf.iter_mut().enumerate().take(end).skip(start) {
+            let dt = (j - start) as f64 / rate_f;
+            let x = noise.next();
+            hp = hp_a * (hp + x - prev_x);
+            prev_x = x;
+            lp += lp_a * (hp - lp);
+            let env = (-dt * decay).exp() * attack(dt, 0.0015);
+            *slot += amp * env * lp;
+        }
+    }
+
+    // Soft crowd-bed layer + overall audience swell/fade envelope.
+    let mut bed_lp = 0.0;
+    let mut bed_hp = 0.0;
+    let mut bed_prev = 0.0;
+    let mut peak = 0.001f64;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let t = i as f64 / rate_f;
+        let x = noise.next();
+        bed_hp = 0.85 * (bed_hp + x - bed_prev);
+        bed_prev = x;
+        bed_lp += 0.22 * (bed_hp - bed_lp);
+        let swell = attack(t, 0.18) * ((secs - t) / 0.42).clamp(0.0, 1.0);
+        *slot = (*slot + 0.18 * bed_lp) * swell;
+        peak = peak.max(slot.abs());
+    }
+    let norm = 0.9 / peak;
+    for slot in &mut buf {
+        *slot = (*slot * norm).clamp(-1.0, 1.0);
+    }
+    buf
 }
 
 fn attack(t: f64, len: f64) -> f64 {

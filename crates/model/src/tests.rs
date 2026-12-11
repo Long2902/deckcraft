@@ -157,7 +157,15 @@ fn builtin_themes_have_distinct_names() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), t.len());
-    assert!(t.len() >= 8);
+    assert!(t.len() >= 9);
+    assert_eq!(t[0].name, "DeckCraft");
+    assert_eq!(Theme::default().name, "DeckCraft");
+    let ion = t.last().unwrap();
+    assert_eq!(ion.name, "Ion Boardroom");
+    assert_eq!(ion.fonts.major.latin, "Century Gothic");
+    assert_eq!(ion.fonts.minor.latin, "Century Gothic");
+    let got: Vec<String> = ion.colors.colors.iter().map(|c| c.hex().to_ascii_uppercase()).collect();
+    assert_eq!(got, ["000000", "FFFFFF", "343038", "E7E6E6", "B01513", "EA6312", "E6B729", "6AAC90", "54849A", "9E5E9B", "58C1BA", "9A9A9A"]);
 }
 
 #[test]

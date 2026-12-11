@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sound",
             ["Transitions", "Timing"],
             None,
-            "{builtin?: chime|click|camera|whoosh|drumRoll|laser | path? | data: base64, name?, none?: true (No Sound), stopPrevious?: true, loop?: bool (Loop Until Next Sound), index?} — the sound plays as the slide comes in",
+            "{builtin?: chime|click|camera|whoosh|drumRoll|laser|applause | path? | data: base64, name?, none?: true (No Sound), stopPrevious?: true, loop?: bool (Loop Until Next Sound), index?} — the sound plays as the slide comes in",
             has_slide,
             sound
         ),
@@ -160,10 +160,11 @@ fn sound(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (name, bytes) = match str_param(p, "builtin") {
         Some(id) => {
-            let (id, label) = crate::sounds::BUILTIN.iter().find(|b| b.0.eq_ignore_ascii_case(id)).ok_or_else(|| {
-                let ids: Vec<&str> = crate::sounds::BUILTIN.iter().map(|b| b.0).collect();
-                bad("transition.sound", format!("unknown built-in sound `{id}` (one of {})", ids.join(", ")))
-            })?;
+            let (id, label) =
+                crate::sounds::BUILTIN.iter().find(|b| b.0.eq_ignore_ascii_case(id) || b.1.eq_ignore_ascii_case(id)).ok_or_else(|| {
+                    let ids: Vec<&str> = crate::sounds::BUILTIN.iter().map(|b| b.0).collect();
+                    bad("transition.sound", format!("unknown built-in sound `{id}` (one of {})", ids.join(", ")))
+                })?;
             let bytes = crate::sounds::builtin(id).ok_or_else(|| bad("transition.sound", "built-in sound failed"))?;
             (format!("{label}.wav"), bytes)
         }
@@ -210,4 +211,22 @@ fn apply_all(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn list(_s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(Value::Array(TRANSITIONS.iter().map(|t| json!({"id": t.0, "label": t.1, "category": t.2, "duration": t.3, "options": t.4})).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_sound_accepts_applause_by_id_and_label() {
+        let mut s = Session::with_new();
+        let r = s.execute("transition.sound", &json!({"builtin": "applause"})).unwrap();
+        assert_eq!(r["sound"], "Applause.wav");
+        assert_eq!(r["playable"], true);
+        let r2 = s.execute("transition.sound", &json!({"builtin": "Applause"})).unwrap();
+        assert_eq!(r2["sound"], "Applause.wav");
+        let r3 = s.execute("transition.sound", &json!({"builtin": "Drum Roll"})).unwrap();
+        assert_eq!(r3["sound"], "Drum Roll.wav");
+        assert!(s.execute("transition.sound", &json!({"builtin": "notASound"})).is_err());
+    }
 }

@@ -23,6 +23,8 @@ mod graphics;
 mod logging;
 #[cfg(not(target_arch = "wasm32"))]
 mod pasteboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod updater;
 
 use deckcraft_engine::Session;
 use deckcraft_ui_egui::{Services, SlideApp};
@@ -68,8 +70,12 @@ fn config_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+fn prefs_enabled() -> bool {
+    std::env::var_os("DECKCRAFT_NO_PREFS").is_none()
+}
+
 fn load_prefs(app: &mut SlideApp) {
-    if std::env::var_os("DECKCRAFT_NO_PREFS").is_some() {
+    if !prefs_enabled() {
         return;
     }
     let Some(dir) = config_dir() else { return };
@@ -83,7 +89,7 @@ fn load_prefs(app: &mut SlideApp) {
 }
 
 fn save_prefs(app: &SlideApp) {
-    if std::env::var_os("DECKCRAFT_NO_PREFS").is_some() {
+    if !prefs_enabled() {
         return;
     }
     if let Some(dir) = config_dir() {
@@ -121,6 +127,8 @@ fn services() -> Services {
         audio_out: std::env::var_os("DECKCRAFT_NO_AUDIO")
             .is_none()
             .then(|| Box::new(audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>),
+        #[cfg(not(target_arch = "wasm32"))]
+        updater: Some(updater::service()),
         ..Default::default()
     }
 }
@@ -240,6 +248,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = SlideApp::new(Session::new(), services());
             load_prefs(&mut app);
+            if prefs_enabled() && control_port.is_none() && app.ui.auto_check_updates && std::env::var_os(updater::ENV_DISABLE_AUTO_UPDATE).is_none()
+            {
+                app.update_ui.trigger_startup_check();
+            }
             // AutoRecover: reopen what a previous run left unsaved, then keep it current.
             if std::env::var_os("DECKCRAFT_NO_RECOVERY").is_none() {
                 app.session.recovery_dir = deckcraft_engine::recovery::default_dir();

@@ -1014,7 +1014,11 @@ fn animation(app: &mut SlideApp, ui: &mut Ui) {
     let anims = slide.animations.clone();
     let size = (st.doc.slide_size.width, st.doc.slide_size.height);
     let effects = deckcraft_anim::Timeline::new(slide, size.0, size.1).effects();
-    let names: Vec<(u32, String)> = st.shapes().iter().map(|s| (s.id.0, s.name.clone())).collect();
+    let mut names: Vec<(u32, String)> = vec![];
+    deckcraft_model::walk(st.shapes(), &mut |s, _| {
+        let label = if s.name.is_empty() { format!("Shape {}", s.id) } else { s.name.clone() };
+        names.push((s.id.0, label));
+    });
     let selected: Vec<u32> = st.selection.shapes.iter().map(|i| i.0).collect();
     ui.horizontal(|ui| {
         let playing = app.anim_preview_active();
@@ -1033,23 +1037,30 @@ fn animation(app: &mut SlideApp, ui: &mut Ui) {
     let pps = animtimeline::pixels_per_second(track_w, seconds);
     let mut click = 0;
     for (i, a) in anims.iter().enumerate() {
-        if a.start == AnimStart::OnClick {
+        if a.trigger.is_none() && a.start == AnimStart::OnClick {
             click += 1;
         }
         let name = names.iter().find(|(id, _)| *id == a.shape.0).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Shape {}", a.shape));
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let resp = if let Some(tid) = a.trigger {
+            let tname = names.iter().find(|(id, _)| *id == tid.0).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Shape {tid}"));
+            resp.on_hover_text(format!("Trigger: On Click of {tname}"))
+        } else {
+            resp
+        };
         let sel = selected.contains(&a.shape.0);
         if sel || resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(4), if sel { t.selected } else { t.hover });
         }
         let p = ui.painter();
-        p.text(
-            pos2(r.min.x + 6.0, r.center().y),
-            Align2::LEFT_CENTER,
-            if a.start == AnimStart::OnClick { click.to_string() } else { String::new() },
-            theme::font(12.0),
-            t.text_dim,
-        );
+        let (lead_text, lead_color) = if a.trigger.is_some() {
+            ("⚡".to_string(), t.accent)
+        } else if a.start == AnimStart::OnClick {
+            (click.to_string(), t.text_dim)
+        } else {
+            (String::new(), t.text_dim)
+        };
+        p.text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, lead_text, theme::font(12.0), lead_color);
         let icon = match a.class {
             AnimClass::Entrance => Icon::AnimEntrance,
             AnimClass::Emphasis => Icon::AnimEmphasis,
@@ -1132,6 +1143,20 @@ fn animation(app: &mut SlideApp, ui: &mut Ui) {
                     ui.close();
                 }
             }
+            ui.menu_button("Trigger", |ui| {
+                if ui.selectable_label(a.trigger.is_none(), "None (On Slide Click)").clicked() {
+                    run(app, "animation.timing", json!({"index": i, "trigger": null}));
+                    ui.close();
+                }
+                ui.separator();
+                for (id, sname) in &names {
+                    let on = a.trigger.is_some_and(|tid| tid.0 == *id);
+                    if ui.selectable_label(on, format!("On Click of {sname}")).clicked() {
+                        run(app, "animation.timing", json!({"index": i, "trigger": *id}));
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui.button("Move Up").clicked() {
                 run(app, "animation.move", json!({"index": i, "to": i.saturating_sub(1)}));

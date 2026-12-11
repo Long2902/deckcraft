@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Animation Styles",
             ["Animations", "Animation"],
             None,
-            "{effect: fade|fly|zoom|wipe|appear|spin|pulse|fadeOut|lines|… (animation.list), class?: entrance|emphasis|exit|path, option?, ids?} — replaces the shapes' animations",
+            "{effect: fade|fly|zoom|wipe|appear|spin|pulse|fadeOut|lines|… (animation.list), class?: entrance|emphasis|exit|path, option?, trigger?: shapeId|name|null, ids?} — replaces the shapes' animations",
             has_selection,
             set
         ),
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Animation",
             ["Animations", "Advanced Animation"],
             None,
-            "{effect, class?, option?, start?: onClick|withPrevious|afterPrevious, duration?: ms, delay?: ms, ids?}",
+            "{effect, class?, option?, start?: onClick|withPrevious|afterPrevious, duration?: ms, delay?: ms, trigger?: shapeId|name|null, ids?}",
             has_selection,
             add
         ),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Timing",
             ["Animations", "Timing"],
             None,
-            "{index? (else selected shapes), start?: onClick|withPrevious|afterPrevious, duration?: ms, delay?: ms, repeat?: n, rewind?: bool, trigger?: shape id | null}",
+            "{index? (else selected shapes), start?: onClick|withPrevious|afterPrevious, duration?: ms, delay?: ms, repeat?: n, rewind?: bool, trigger?: shapeId|name|null}",
             has_slide,
             timing
         ),
@@ -181,9 +181,55 @@ pub fn default_path(effect: &str, option: &str) -> String {
     }
 }
 
+fn resolve_trigger(slide: &deckcraft_model::Slide, value: &Value, cmd: &str) -> Result<Option<deckcraft_model::ShapeId>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let id = n.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(cmd, format!("invalid trigger shape id `{n}`")))?;
+            let sid = deckcraft_model::ShapeId(id);
+            if deckcraft_model::find_shape(&slide.shapes, sid).is_some() {
+                Ok(Some(sid))
+            } else {
+                Err(bad(cmd, format!("trigger shape {id} does not exist on this slide")))
+            }
+        }
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return Ok(None);
+            }
+            if let Ok(id) = trimmed.parse::<u32>() {
+                let sid = deckcraft_model::ShapeId(id);
+                if deckcraft_model::find_shape(&slide.shapes, sid).is_some() {
+                    return Ok(Some(sid));
+                }
+            }
+            let mut exact = None;
+            let mut ci = None;
+            deckcraft_model::walk(&slide.shapes, &mut |sh, _| {
+                if exact.is_none() && sh.name == trimmed {
+                    exact = Some(sh.id);
+                } else if ci.is_none() && sh.name.eq_ignore_ascii_case(trimmed) {
+                    ci = Some(sh.id);
+                }
+            });
+            exact.or(ci).map(Some).ok_or_else(|| bad(cmd, format!("trigger shape `{trimmed}` does not exist on this slide")))
+        }
+        _ => Err(bad(cmd, "`trigger` must be a shape id, shape name, or null")),
+    }
+}
+
+fn trigger_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Option<deckcraft_model::ShapeId>>> {
+    let Some(v) = p.get("trigger") else { return Ok(None) };
+    let st = s.doc()?;
+    let sl = st.doc.slides.get(st.selection.slide).ok_or_else(|| bad(cmd, "no slide"))?;
+    resolve_trigger(sl, v, cmd).map(Some)
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
     let a = build(p)?;
+    let explicit_trigger = trigger_param(s, p, "animation.set")?;
     s.edit(|doc, sel| {
         let sl = doc.slides.get_mut(sel.slide).ok_or_else(|| bad("animation.set", "no slide"))?;
         let sl = Arc::make_mut(sl);
@@ -194,7 +240,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             if ids.contains(&x.shape) {
                 if !placed.contains(&x.shape) {
                     placed.push(x.shape);
-                    out.push(Animation { shape: x.shape, start: x.start, ..a.clone() });
+                    out.push(Animation { shape: x.shape, start: x.start, trigger: explicit_trigger.unwrap_or(x.trigger), ..a.clone() });
                 }
             } else {
                 out.push(x);
@@ -202,7 +248,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for id in &ids {
             if !placed.contains(id) {
-                out.push(Animation { shape: *id, ..a.clone() });
+                out.push(Animation { shape: *id, trigger: explicit_trigger.flatten(), ..a.clone() });
             }
         }
         if a.effect == "none" {
@@ -215,7 +261,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
-    let a = build(p)?;
+    let mut a = build(p)?;
+    if let Some(t) = trigger_param(s, p, "animation.add")? {
+        a.trigger = t;
+    }
     s.edit(|doc, sel| {
         let sl = Arc::make_mut(doc.slides.get_mut(sel.slide).ok_or_else(|| bad("animation.add", "no slide"))?);
         for (k, id) in ids.iter().enumerate() {
@@ -287,7 +336,7 @@ fn timing(s: &mut Session, p: &Value) -> Result<Value> {
     let delay = p.get("delay").and_then(Value::as_u64).map(|v| v.min(600_000) as u32);
     let repeat = p.get("repeat").and_then(Value::as_u64).map(|v| v.min(u32::MAX as u64) as u32);
     let rewind = bool_param(p, "rewind");
-    let trigger = p.get("trigger").map(|v| v.as_u64().and_then(|x| u32::try_from(x).ok()).map(deckcraft_model::ShapeId));
+    let trigger = trigger_param(s, p, "animation.timing")?;
     each_target(s, p, |a| {
         if let Some(x) = start {
             a.start = x;
@@ -524,5 +573,40 @@ mod tests {
         // Apply to shape 3 - painter still armed
         s.execute("animation.painterApply", &json!({"ids": [id3]})).unwrap();
         assert!(s.anim_painter.is_some());
+    }
+
+    #[test]
+    fn trigger_resolution_validates_ids_names_groups_and_preserves_on_set() {
+        let mut s = Session::with_new();
+        let s1 = s.execute("shape.insert", &json!({"preset": "rect", "rect": [10.0, 10.0, 100.0, 50.0]})).unwrap();
+        let id1 = s1["id"].as_u64().unwrap();
+        s.execute("shape.rename", &json!({"id": id1, "name": "Start Button"})).unwrap();
+        let s2 = s.execute("shape.insert", &json!({"preset": "ellipse", "rect": [150.0, 10.0, 100.0, 50.0]})).unwrap();
+        let id2 = s2["id"].as_u64().unwrap();
+
+        // animation.add accepts trigger by shape name (case-insensitive).
+        s.execute("animation.add", &json!({"effect": "fade", "ids": [id2], "trigger": "start button"})).unwrap();
+        let got = s.execute("animation.get", &json!({})).unwrap();
+        assert_eq!(got[0]["trigger"].as_u64(), Some(id1));
+
+        // animation.set preserves existing trigger unless overridden.
+        s.execute("animation.set", &json!({"effect": "zoom", "ids": [id2]})).unwrap();
+        let got = s.execute("animation.get", &json!({})).unwrap();
+        assert_eq!(got[0]["effect"].as_str(), Some("zoom"));
+        assert_eq!(got[0]["trigger"].as_u64(), Some(id1));
+
+        // Invalid trigger name or nonexistent numeric id returns Err instead of clearing to None.
+        assert!(s.execute("animation.timing", &json!({"index": 0, "trigger": "No Such Shape"})).is_err());
+        assert!(s.execute("animation.timing", &json!({"index": 0, "trigger": 999_999})).is_err());
+        let got = s.execute("animation.get", &json!({})).unwrap();
+        assert_eq!(got[0]["trigger"].as_u64(), Some(id1), "failed trigger call must not clear existing trigger");
+
+        // Numeric string resolves to shape id, and "none" / null clears trigger.
+        s.execute("animation.timing", &json!({"index": 0, "trigger": "none"})).unwrap();
+        assert!(s.execute("animation.get", &json!({})).unwrap()[0]["trigger"].is_null());
+        s.execute("animation.timing", &json!({"index": 0, "trigger": id1.to_string()})).unwrap();
+        assert_eq!(s.execute("animation.get", &json!({})).unwrap()[0]["trigger"].as_u64(), Some(id1));
+        s.execute("animation.set", &json!({"effect": "fade", "ids": [id2], "trigger": null})).unwrap();
+        assert!(s.execute("animation.get", &json!({})).unwrap()[0]["trigger"].is_null());
     }
 }

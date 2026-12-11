@@ -75,8 +75,11 @@ pub fn title_bar(app: &mut SlideApp, ui: &mut Ui) {
         let has_doc = app.session.active().is_some();
         let dirty = app.session.active().is_some_and(|d| d.is_dirty());
         crate::qat::show(app, &mut child);
-        let title =
-            app.session.active().map(|d| format!("{}{} — {}", d.title(), if dirty { " — Edited" } else { "" }, "DuyLong Powerpoint")).unwrap_or_else(|| "DuyLong Powerpoint".into());
+        let title = app
+            .session
+            .active()
+            .map(|d| format!("{}{} — {}", d.title(), if dirty { " — Edited" } else { "" }, "DuyLong Powerpoint"))
+            .unwrap_or_else(|| "DuyLong Powerpoint".into());
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, title, theme::font(13.0), t.text);
         // Right side.
         let mut right = ui.new_child(
@@ -1991,15 +1994,24 @@ fn animations(app: &mut SlideApp, ui: &mut Ui) {
         });
         big(app, ui, Icon::AnimationPane, "Animation\nPane", "view.pane", json!({"pane": "animation"}));
         let r = big_button(ui, Icon::Trigger, "Trigger", cur.is_some());
+        let cur_trig = cur.as_ref().and_then(|c| c.trigger);
         egui::Popup::menu(&r).show(|ui| {
-            if ui.button("On Click of… (none)").clicked() {
+            if ui.selectable_label(cur_trig.is_none(), "On Click of… (none)").clicked() {
                 run(app, "animation.timing", json!({"trigger": null}));
+                ui.close();
             }
-            let shapes: Vec<(u32, String)> =
-                app.session.active().map(|d| d.shapes().iter().map(|s| (s.id.0, s.name.clone())).collect()).unwrap_or_default();
+            let mut shapes: Vec<(u32, String)> = vec![];
+            if let Some(d) = app.session.active() {
+                deckcraft_model::walk(d.shapes(), &mut |s, _| {
+                    let label = if s.name.is_empty() { format!("Shape {}", s.id) } else { s.name.clone() };
+                    shapes.push((s.id.0, label));
+                });
+            }
             for (id, name) in shapes {
-                if ui.button(format!("On Click of {name}")).clicked() {
+                let on = cur_trig.is_some_and(|t| t.0 == id);
+                if ui.selectable_label(on, format!("On Click of {name}")).clicked() {
                     run(app, "animation.timing", json!({"trigger": id}));
+                    ui.close();
                 }
             }
         });

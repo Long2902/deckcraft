@@ -35,6 +35,7 @@ pub mod theme;
 pub mod thumbs;
 pub mod toast;
 pub mod uifonts;
+pub mod updater;
 pub mod widgets;
 
 use std::collections::HashMap;
@@ -220,6 +221,12 @@ pub struct Services {
     pub clipboard_set_html: Option<Box<dyn FnMut(&str, &str) -> bool>>,
     /// Audio output for media playback (cpal on desktop); without one media plays silently.
     pub audio_out: Option<Box<dyn deckcraft_media::AudioOut>>,
+    /// Desktop auto-updater backend (GitHub Releases); `None` on web and in `Services::default()`.
+    pub updater: Option<updater::UpdaterService>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +281,9 @@ pub struct UiState {
     pub comment_focus: Option<(usize, usize)>,
     /// Quick Access Toolbar buttons, left to right.
     pub qat: Vec<qat::QatItem>,
+    /// Check for new releases on startup (desktop only).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for UiState {
@@ -305,6 +315,7 @@ impl Default for UiState {
             grayscale: false,
             comment_focus: None,
             qat: qat::defaults(),
+            auto_check_updates: true,
         }
     }
 }
@@ -515,6 +526,8 @@ pub struct SlideApp {
     next_file_id: u64,
     /// Picks and drops whose bytes have not arrived yet.
     pending_files: Vec<PendingFile>,
+    /// Auto-updater UI state (banner, About/Backstage section, startup check).
+    pub update_ui: updater::UpdateUi,
 }
 
 fn grid_options_touched(p: &Value) -> bool {
@@ -583,6 +596,7 @@ impl SlideApp {
             twisting: false,
             next_file_id: 1,
             pending_files: Vec::new(),
+            update_ui: updater::UpdateUi::default(),
         }
     }
 
@@ -1561,6 +1575,11 @@ impl SlideApp {
         self.last_time = now;
         self.drain_control(ctx);
         self.poll_opening();
+        let has_unsaved = self.session.documents().iter().any(|d| d.is_dirty() || d.selection.text.is_some());
+        if self.update_ui.poll(&mut self.services, ctx, has_unsaved) {
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.fonts_ready {
             self.drain_inbox();
         }
@@ -1817,6 +1836,7 @@ impl SlideApp {
         self.keyboard(&ctx);
         self.sync_backstage();
         ribbon::title_bar(self, ui);
+        updater::banner(self, ui);
         if self.backstage.is_none() && self.session.active().is_some() {
             ribbon::show(self, ui);
             status::status_bar(self, ui);

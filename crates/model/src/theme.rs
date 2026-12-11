@@ -251,6 +251,15 @@ pub fn builtin_themes() -> Vec<Theme> {
             "Roboto",
             "Roboto",
         ),
+        t(
+            "Ion Boardroom",
+            scheme(
+                "Ion Boardroom",
+                ["000000", "FFFFFF", "343038", "E7E6E6", "B01513", "EA6312", "E6B729", "6AAC90", "54849A", "9E5E9B", "58C1BA", "9A9A9A"],
+            ),
+            "Century Gothic",
+            "Century Gothic",
+        ),
     ]
 }
 

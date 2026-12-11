@@ -1,0 +1,190 @@
+name: DuyLong Powerpoint Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.0; leave empty to use v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: duylong-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          if (-not (Test-Path -LiteralPath (Join-Path $tools 'wix.exe'))) {
+            dotnet tool install --global wix --version 5.0.2
+            if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed ($LASTEXITCODE)" }
+          }
+          $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Resolve and validate release tag against Cargo.toml
+        id: meta
+        shell: pwsh
+        env:
+          GH_EVENT_NAME: ${{ github.event_name }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          GH_REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inPkg = $false
+          $cargoVer = $null
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            if ($line -match '^\s*\[') {
+              $inPkg = ($line.Trim() -eq '[workspace.package]')
+              continue
+            }
+            if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVer = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVer) { throw 'Could not read [workspace.package] version from Cargo.toml' }
+
+          if ($env:GH_EVENT_NAME -eq 'push' -and $env:GH_REF_TYPE -eq 'tag') {
+            $tag = $env:GH_REF_NAME.Trim()
+          } elseif ($env:INPUT_TAG -and $env:INPUT_TAG.Trim()) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$cargoVer"
+          }
+
+          if ($tag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag': expected SemVer tag matching ^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$"
+          }
+
+          $ver = $tag -replace '^v', ''
+          if ($ver -ne $cargoVer) {
+            throw "Release tag version '$ver' does not match [workspace.package] version '$cargoVer' in Cargo.toml (would cause an infinite self-update loop)"
+          }
+
+          $isPrerelease = if ($ver -like '*-*') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "Validated tag: $tag | version: $ver | prerelease: $isPrerelease"
+
+      - name: Build Windows x64 MSI and Portable ZIP
+        shell: pwsh
+        env:
+          DECKCRAFT_VERSION: ${{ steps.meta.outputs.version }}
+          DECKCRAFT_BUILD_SHA: ${{ github.sha }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:DIST = Join-Path $env:GITHUB_WORKSPACE 'dist\release'
+          $env:DECKCRAFT_BUILD_DATE = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          & pwsh -NoProfile -File packaging/windows/package.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist\release'
+          $files = Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Extension -in '.msi', '.zip' } | Sort-Object Name
+          if (-not $files) { throw "No .msi or .zip assets found in $dist" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath $sumsPath
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duylong-powerpoint-windows-x64
+          path: |
+            dist/release/*.msi
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create draft release, upload assets, and publish atomically
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          RELEASE_TARGET_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist\release'
+          $assets = @(
+            Get-ChildItem -LiteralPath $dist -File |
+              Where-Object { $_.Extension -in '.msi', '.zip' -or $_.Name -eq 'SHA256SUMS.txt' } |
+              Sort-Object Name |
+              ForEach-Object { $_.FullName }
+          )
+          if ($assets.Count -lt 3) {
+            throw "Expected .msi, .zip, and SHA256SUMS.txt in $dist, found $($assets.Count)"
+          }
+
+          $prevEap = $ErrorActionPreference
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & gh release view $env:RELEASE_TAG 1>$null 2>$null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+
+          if (-not $exists) {
+            $createArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              '--draft',
+              '--target', $env:RELEASE_TARGET_SHA,
+              '--title', "DuyLong Powerpoint $env:RELEASE_TAG",
+              '--generate-notes'
+            )
+            if ($env:RELEASE_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create (draft) failed' }
+          }
+
+          & gh release upload $env:RELEASE_TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+
+          & gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'gh release edit --draft=false failed' }

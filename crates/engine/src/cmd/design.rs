@@ -145,6 +145,16 @@ fn theme(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"theme": name}))
 }
 
+fn file_stem(raw: &str) -> Option<&str> {
+    let file = raw.rsplit(['/', '\\']).next()?.trim();
+    let stem = match file.rfind('.') {
+        Some(i) if i > 0 => file.get(..i).unwrap_or(file),
+        _ => file,
+    }
+    .trim();
+    (!stem.is_empty()).then_some(stem)
+}
+
 fn browse_theme(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = if let Some(data) = str_param(p, "data") {
         super::base64_decode(data).ok_or_else(|| bad("design.browseTheme", "invalid base64 `data`"))?
@@ -160,7 +170,12 @@ fn browse_theme(s: &mut Session, p: &Value) -> Result<Value> {
     if !deckcraft_pptx::sniff(&bytes) {
         return Err(bad("design.browseTheme", "not a theme or PowerPoint file"));
     }
-    let (theme, media) = deckcraft_pptx::import_theme(&bytes).map_err(|e| bad("design.browseTheme", e.to_string()))?;
+    let (mut theme, media) = deckcraft_pptx::import_theme(&bytes).map_err(|e| bad("design.browseTheme", e.to_string()))?;
+    if (theme.name.trim().is_empty() || theme.name.eq_ignore_ascii_case("Theme"))
+        && let Some(stem) = str_param(p, "name").or_else(|| str_param(p, "path")).and_then(file_stem)
+    {
+        theme.name = stem.to_string();
+    }
     let name = theme.name.clone();
     s.edit(|doc, sel| {
         // The theme's pictures (format-scheme blip fills) get ids of this deck.
@@ -172,6 +187,7 @@ fn browse_theme(s: &mut Session, p: &Value) -> Result<Value> {
         let theme = if map.is_empty() { theme.clone() } else { remap_media_ids(&theme, &map)? };
         let mi = master_index(doc, sel);
         let m = Arc::make_mut(doc.masters.get_mut(mi).ok_or_else(|| bad("design.browseTheme", "no master"))?);
+        m.name = theme.name.clone();
         m.theme = theme;
         m.color_map = vec![];
         Ok(())
@@ -1756,6 +1772,51 @@ mod browse_theme_tests {
         assert_eq!(s.doc().unwrap().doc.masters[0].theme, before);
         assert!(s.execute("design.browseTheme", &json!({"data": "AAAA"})).is_err());
         assert!(s.execute("design.browseTheme", &json!({})).is_err());
+    }
+
+    #[test]
+    fn browse_theme_imports_theme_manager_thmx_and_updates_master_name() {
+        use std::io::Write as _;
+
+        let build_thmx = |attr_name: &str| {
+            let theme_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{attr_name}"><a:themeElements><a:clrScheme name="Ion"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="343038"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="B01513"/></a:accent1><a:accent2><a:srgbClr val="EA6312"/></a:accent2><a:accent3><a:srgbClr val="E6B729"/></a:accent3><a:accent4><a:srgbClr val="6AAC90"/></a:accent4><a:accent5><a:srgbClr val="54849A"/></a:accent5><a:accent6><a:srgbClr val="9E5E9B"/></a:accent6><a:hlink><a:srgbClr val="58C1BA"/></a:hlink><a:folHlink><a:srgbClr val="9A9A9A"/></a:folHlink></a:clrScheme><a:fontScheme name="Ion"><a:majorFont><a:latin typeface="Century Gothic"/></a:majorFont><a:minorFont><a:latin typeface="Century Gothic"/></a:minorFont></a:fontScheme><a:fmtScheme name="Ion"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#
+            );
+            let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default();
+            out.start_file("[Content_Types].xml", o).unwrap();
+            out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/theme/themeManager.xml" ContentType="application/vnd.openxmlformats-officedocument.themeManager+xml"/><Override PartName="/theme/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#).unwrap();
+            out.start_file("_rels/.rels", o).unwrap();
+            out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="theme/themeManager.xml"/></Relationships>"#).unwrap();
+            out.start_file("theme/themeManager.xml", o).unwrap();
+            out.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?><a:themeManager xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#,
+            )
+            .unwrap();
+            out.start_file("theme/_rels/themeManager.xml.rels", o).unwrap();
+            out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#).unwrap();
+            out.start_file("theme/theme/theme1.xml", o).unwrap();
+            out.write_all(theme_xml.as_bytes()).unwrap();
+            crate::cmd::base64_encode(&out.finish().unwrap().into_inner())
+        };
+
+        let mut s = Session::with_new();
+        let res = s.execute("design.browseTheme", &json!({"name": "Custom.thmx", "data": build_thmx("Ion Boardroom")})).unwrap();
+        assert_eq!(res["theme"], "Ion Boardroom");
+        assert_eq!(s.doc().unwrap().doc.masters[0].name, "Ion Boardroom");
+        assert_eq!(s.doc().unwrap().doc.masters[0].theme.name, "Ion Boardroom");
+        assert_eq!(s.doc().unwrap().doc.masters[0].theme.fonts.major.latin, "Century Gothic");
+
+        // Generic "Theme" attribute falls back to the file stem.
+        let res = s.execute("design.browseTheme", &json!({"name": "Boardroom Deck.thmx", "data": build_thmx("Theme")})).unwrap();
+        assert_eq!(res["theme"], "Boardroom Deck");
+        assert_eq!(s.doc().unwrap().doc.masters[0].name, "Boardroom Deck");
+        assert_eq!(s.doc().unwrap().doc.masters[0].theme.name, "Boardroom Deck");
+
+        // Built-in Ion Boardroom applies cleanly too.
+        s.execute("design.theme", &json!({"name": "Ion Boardroom"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.masters[0].name, "Ion Boardroom");
+        assert_eq!(s.doc().unwrap().doc.masters[0].theme.colors.get(deckcraft_color::SchemeSlot::Accent1).hex().to_ascii_uppercase(), "B01513");
     }
 
     fn undo_len(s: &crate::Session) -> usize {

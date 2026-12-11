@@ -153,10 +153,60 @@ mod import_theme_tests {
         out.finish().unwrap().into_inner()
     }
 
+    /// Standard MS Office `.thmx`: `officeDocument` points to `theme/themeManager.xml`
+    /// (`<a:themeManager>`), whose own `theme` relationship points to `theme/theme/theme1.xml`.
+    fn thmx_theme_manager(pptx: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(pptx)).unwrap();
+        let mut theme = String::new();
+        z.by_name("ppt/theme/theme1.xml").unwrap().read_to_string(&mut theme).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        out.start_file("[Content_Types].xml", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/theme/themeManager.xml" ContentType="application/vnd.openxmlformats-officedocument.themeManager+xml"/><Override PartName="/theme/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#).unwrap();
+        out.start_file("_rels/.rels", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="theme/themeManager.xml"/></Relationships>"#).unwrap();
+        out.start_file("theme/themeManager.xml", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><a:themeManager xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#)
+            .unwrap();
+        out.start_file("theme/_rels/themeManager.xml.rels", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#).unwrap();
+        out.start_file("theme/theme/theme1.xml", o).unwrap();
+        out.write_all(theme.as_bytes()).unwrap();
+        out.finish().unwrap().into_inner()
+    }
+
+    /// A `.thmx` with no `officeDocument` rel, resolved via a root `theme` rel in `_rels/.rels`.
+    fn thmx_root_theme_rel(pptx: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(pptx)).unwrap();
+        let mut theme = String::new();
+        z.by_name("ppt/theme/theme1.xml").unwrap().read_to_string(&mut theme).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        out.start_file("_rels/.rels", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#).unwrap();
+        out.start_file("theme/theme1.xml", o).unwrap();
+        out.write_all(theme.as_bytes()).unwrap();
+        out.finish().unwrap().into_inner()
+    }
+
+    /// A `.thmx` with no `officeDocument` rel, resolved via `[Content_Types].xml` fallback.
+    fn thmx_content_type_fallback(pptx: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(pptx)).unwrap();
+        let mut theme = String::new();
+        z.by_name("ppt/theme/theme1.xml").unwrap().read_to_string(&mut theme).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        out.start_file("[Content_Types].xml", o).unwrap();
+        out.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/custom/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#).unwrap();
+        out.start_file("custom/theme1.xml", o).unwrap();
+        out.write_all(theme.as_bytes()).unwrap();
+        out.finish().unwrap().into_inner()
+    }
+
     #[test]
     fn reads_the_theme_of_a_pptx_and_of_a_thmx() {
         let pptx = crate::export(&custom()).unwrap();
-        for bytes in [pptx.clone(), thmx(&pptx)] {
+        for bytes in [pptx.clone(), thmx(&pptx), thmx_theme_manager(&pptx), thmx_root_theme_rel(&pptx), thmx_content_type_fallback(&pptx)] {
             let (t, _) = crate::import_theme(&bytes).unwrap();
             assert_eq!(t.name, "Harbour");
             assert_eq!(t.fonts.major.latin, "Lato");

@@ -144,6 +144,16 @@ impl Package {
             .find(|d| d.attr("Extension").is_some_and(|e| e.eq_ignore_ascii_case(&ext)))
             .and_then(|d| d.attr("ContentType").map(String::from))
     }
+    /// Part names whose `[Content_Types].xml` `Override` matches `ct` (case-insensitive).
+    pub fn parts_by_content_type(&self, ct: &str) -> Vec<String> {
+        let Some(doc) = self.xml("[Content_Types].xml") else { return vec![] };
+        doc.root
+            .children_named("Override")
+            .filter(|o| o.attr("ContentType").is_some_and(|c| c.eq_ignore_ascii_case(ct)))
+            .filter_map(|o| o.attr("PartName").map(|p| p.trim_start_matches('/').to_string()))
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
     pub fn original_name(&self, name: &str) -> Option<&str> {
         self.parts.get(&norm(name)).map(|(n, _)| n.as_str())
     }
