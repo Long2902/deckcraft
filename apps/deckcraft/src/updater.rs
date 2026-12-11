@@ -1260,11 +1260,24 @@ fn install_windows_msi(_msi_path: &Path) -> Result<bool, String> {
     Err("Windows MSI install is only supported on Windows".into())
 }
 
-#[cfg(target_os = "windows")]
-fn install_windows_portable(zip_path: &Path) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
+#[cfg(any(target_os = "windows", test))]
+fn validate_portable_exe_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty()
+        || name.trim() == "."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid portable executable name `{name}`"));
+    }
+    Ok(())
+}
 
-    const SCRIPT: &str = r#"
+#[cfg(any(target_os = "windows", test))]
+fn windows_portable_script() -> &'static str {
+    r#"
 param(
   [int]$WaitPid,
   [string]$ZipPath,
@@ -1272,51 +1285,140 @@ param(
   [string]$ExeName
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($ExeName) -or $ExeName.Trim() -eq '.' -or $ExeName.Contains('/') -or $ExeName.Contains('\') -or $ExeName.Contains(':') -or $ExeName.Contains('..') -or ($ExeName -match '[\x00-\x1F\x7F-\x9F]')) {
+  if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }
+  throw "Invalid executable name: $ExeName"
+}
 try { Wait-Process -Id $WaitPid -Timeout 30 -ErrorAction SilentlyContinue } catch {}
+Start-Sleep -Milliseconds 400
 $stageParent = [IO.Path]::GetDirectoryName($ZipPath)
 if (-not $stageParent) { $stageParent = [IO.Path]::GetTempPath() }
 $stage = Join-Path $stageParent ("duylong-portable-stage-" + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
+[IO.Directory]::CreateDirectory($stage) | Out-Null
 $backedUp = @()
+$created = @()
 try {
   Expand-Archive -LiteralPath $ZipPath -DestinationPath $stage -Force
-  $exeFile = Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -ieq $ExeName } | Select-Object -First 1
-  if (-not $exeFile) { throw "Updated executable $ExeName not found in archive" }
-  $srcDir = $exeFile.Directory.FullName
-  $files = Get-ChildItem -LiteralPath $srcDir -File
-  foreach ($f in $files) {
-    $dst = Join-Path $InstallDir $f.Name
-    if (Test-Path -LiteralPath $dst) {
-      $bak = "$dst.bak"
-      Move-Item -LiteralPath $dst -Destination $bak -Force
-      $backedUp += ,@($dst, $bak)
+  $stageFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File)
+  $guiFile = $stageFiles | Where-Object { $_.Name -ieq 'deckcraft.exe' } | Select-Object -First 1
+  if (-not $guiFile) {
+    $guiFile = $stageFiles | Where-Object { $_.Name -ieq $ExeName } | Select-Object -First 1
+  }
+  if (-not $guiFile) {
+    throw "Updated executable (deckcraft.exe or $ExeName) not found in archive"
+  }
+  $srcDir = $guiFile.Directory.FullName
+  $isCanonical = ($ExeName -ieq 'deckcraft.exe')
+  $targetExe = Join-Path $InstallDir $ExeName
+  $ops = @()
+  $ops += [pscustomobject]@{ Src = $guiFile.FullName; Dst = $targetExe }
+
+  $cliFile = Join-Path $srcDir 'deckcraft-cli.exe'
+  if ((Test-Path -LiteralPath $cliFile -PathType Leaf) -and ($cliFile -ine $guiFile.FullName)) {
+    $stem = [IO.Path]::GetFileNameWithoutExtension($ExeName)
+    $cliCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($stem)) {
+      $cliCandidates += @("$stem CLI.exe", "$stem-cli.exe", "${stem}cli.exe")
+    }
+    $cliCandidates += 'deckcraft-cli.exe'
+    $seenCli = @{}
+    $matchedCli = $false
+    foreach ($cand in $cliCandidates) {
+      if ([string]::IsNullOrWhiteSpace($cand) -or ($cand -ieq $ExeName)) { continue }
+      $key = $cand.ToLowerInvariant()
+      if ($seenCli.ContainsKey($key)) { continue }
+      $seenCli[$key] = $true
+      $candDst = Join-Path $InstallDir $cand
+      if (Test-Path -LiteralPath $candDst -PathType Leaf) {
+        $ops += [pscustomobject]@{ Src = $cliFile; Dst = $candDst }
+        $matchedCli = $true
+      }
+    }
+    if (-not $matchedCli -and $isCanonical) {
+      $ops += [pscustomobject]@{ Src = $cliFile; Dst = (Join-Path $InstallDir 'deckcraft-cli.exe') }
     }
   }
-  foreach ($f in $files) {
-    Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $InstallDir $f.Name) -Force
+
+  foreach ($f in @(Get-ChildItem -LiteralPath $srcDir -File | Where-Object { $_.Extension -ine '.exe' })) {
+    if ($f.Name -ieq $ExeName) { continue }
+    $dst = Join-Path $InstallDir $f.Name
+    if ($isCanonical -or (Test-Path -LiteralPath $dst -PathType Leaf)) {
+      $ops += [pscustomobject]@{ Src = $f.FullName; Dst = $dst }
+    }
   }
+
+  foreach ($op in $ops) {
+    if (Test-Path -LiteralPath $op.Dst) {
+      $bak = "$($op.Dst).bak"
+      for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+          if (Test-Path -LiteralPath $bak) {
+            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+          }
+          Move-Item -LiteralPath $op.Dst -Destination $bak -Force
+          break
+        } catch {
+          if ($attempt -eq 10) { throw }
+          Start-Sleep -Milliseconds 300
+        }
+      }
+      $backedUp += ,@($op.Dst, $bak)
+    } else {
+      $created += $op.Dst
+    }
+  }
+
+  foreach ($op in $ops) {
+    Copy-Item -LiteralPath $op.Src -Destination $op.Dst -Force
+  }
+
   foreach ($pair in $backedUp) {
     Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
   }
+  $backedUp = @()
+  $created = @()
+  Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 } catch {
   foreach ($pair in $backedUp) {
-    if (Test-Path -LiteralPath $pair[1]) {
-      Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue
+    $dst = $pair[0]
+    $bak = $pair[1]
+    if (Test-Path -LiteralPath $bak) {
+      if (Test-Path -LiteralPath $dst) {
+        Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+      }
+      Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue
+    }
+  }
+  foreach ($path in $created) {
+    if (Test-Path -LiteralPath $path) {
+      Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     }
   }
   throw
 } finally {
-  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $stage) {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($PSCommandPath) {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+  }
 }
 $targetExe = Join-Path $InstallDir $ExeName
 if (Test-Path -LiteralPath $targetExe) {
   Start-Process -FilePath $targetExe
 }
-"#;
+"#
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_portable(zip_path: &Path) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let install_dir = exe.parent().ok_or_else(|| "cannot resolve installation folder".to_string())?;
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("deckcraft.exe");
-    let script = write_temp_script("duylong-portable", "ps1", SCRIPT)?;
+    validate_portable_exe_name(exe_name)?;
+    let script = write_temp_script("duylong-portable", "ps1", windows_portable_script())?;
     Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
@@ -1691,5 +1793,75 @@ mod tests {
         assert!(!bad_dir.join(asset_name).exists(), "final asset must not exist on mismatch");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn windows_portable_script_supports_renamed_executables_and_rollback() {
+        assert!(validate_portable_exe_name("deckcraft.exe").is_ok());
+        assert!(validate_portable_exe_name("Duy Long Powerpoint.exe").is_ok());
+        assert!(validate_portable_exe_name("Duy Long Powerpoint [Portable].exe").is_ok());
+        for bad in [
+            "",
+            "   ",
+            ".",
+            " . ",
+            "..",
+            "../evil.exe",
+            "sub/app.exe",
+            "sub\\app.exe",
+            "C:evil.exe",
+            "app.exe:ads",
+            "bad\0.exe",
+            "bad\n.exe",
+            "bad\x7f.exe",
+            "bad\u{0085}.exe",
+        ] {
+            assert!(validate_portable_exe_name(bad).is_err(), "expected `{bad:?}` to be rejected");
+        }
+
+        let script = windows_portable_script();
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("[int]$WaitPid"));
+        assert!(script.contains("[string]$ZipPath"));
+        assert!(script.contains("[string]$InstallDir"));
+        assert!(script.contains("[string]$ExeName"));
+        assert!(script.contains("Start-Sleep -Milliseconds 400"));
+
+        // Must search canonical deckcraft.exe first, then fall back to $ExeName.
+        let canonical_lookup = script.find("$_.Name -ieq 'deckcraft.exe'").expect("canonical deckcraft.exe lookup");
+        let fallback_lookup = script.find("$_.Name -ieq $ExeName").expect("fallback $ExeName lookup");
+        assert!(canonical_lookup < fallback_lookup, "canonical deckcraft.exe lookup must precede $ExeName fallback");
+
+        // Must copy the updated GUI binary into Join-Path $InstallDir $ExeName (preserving renamed exe).
+        assert!(script.contains("Join-Path $InstallDir $ExeName"));
+        assert!(script.contains("Start-Process -FilePath $targetExe"));
+
+        // Must handle canonical and renamed CLI candidates.
+        assert!(script.contains("Join-Path $srcDir 'deckcraft-cli.exe'"));
+        assert!(script.contains("[IO.Path]::GetFileNameWithoutExtension($ExeName)"));
+        assert!(script.contains("\"$stem CLI.exe\""));
+        assert!(script.contains("\"$stem-cli.exe\""));
+        assert!(script.contains("\"${stem}cli.exe\""));
+        assert!(script.contains("'deckcraft-cli.exe'"));
+        assert!(script.contains("$_.Extension -ine '.exe'"));
+
+        // Must use -LiteralPath on file cmdlets and never wildcard -Path.
+        assert!(script.contains("Expand-Archive -LiteralPath $ZipPath"));
+        assert!(script.contains("Get-ChildItem -LiteralPath $stage -Recurse -File"));
+        assert!(script.contains("Test-Path -LiteralPath"));
+        assert!(script.contains("Move-Item -LiteralPath"));
+        assert!(script.contains("Copy-Item -LiteralPath"));
+        assert!(script.contains("Remove-Item -LiteralPath"));
+        assert!(!script.contains(" -Path "), "script must avoid wildcard -Path parameter");
+
+        // Must back up to .bak with transient-lock retry and restore/clean on rollback.
+        assert!(script.contains("$($op.Dst).bak"));
+        assert!(script.contains("Start-Sleep -Milliseconds 300"));
+        assert!(script.contains("$backedUp"));
+        assert!(script.contains("$created"));
+        assert!(script.contains("Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue"));
+        assert!(script.contains("Move-Item -LiteralPath $bak -Destination $dst -Force"));
+        assert!(script.contains("Remove-Item -LiteralPath $ZipPath"));
+        assert!(script.contains("Remove-Item -LiteralPath $PSCommandPath"));
     }
 }
